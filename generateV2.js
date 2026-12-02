@@ -1025,6 +1025,12 @@ function createHandler(deps = {}) {
     const who = await lookup(idToken).catch(() => null);
     if (!who || !who.localId) return reply(401, { error: 'Your session expired. Close and reopen the extension.' });
     const uid = who.localId;
+    // Firestore reads/writes use the server's admin token when available, so
+    // users never need (or get) permission to change their own credits.
+    let dbTok = idToken;
+    if (deps.adminToken) {
+      try { dbTok = await deps.adminToken(); } catch (e) { log.error('admin token failed', e); return reply(503, { error: 'Please try again in a minute.' }); }
+    }
 
     const jobId = String(body.jobId || '');
     const mode = String(body.mode || '');
@@ -1032,7 +1038,7 @@ function createHandler(deps = {}) {
     if (!COSTS[mode]) return reply(400, { error: 'Unknown mode.' });
 
     let raw;
-    try { raw = await getDoc(uid, idToken); } catch (e) { return reply(503, { error: e.publicMessage || 'Please try again.' }); }
+    try { raw = await getDoc(uid, dbTok); } catch (e) { return reply(503, { error: e.publicMessage || 'Please try again.' }); }
     if (!raw) return reply(404, { error: 'Your account is not set up yet. Close and reopen the extension.' });
     const d = decDoc(raw);
 
@@ -1062,7 +1068,17 @@ function createHandler(deps = {}) {
     const balance = balanceOf(d);
     if (balance < cost) return reply(402, { error: 'insufficient', needed: cost, balance, shortfall: cost - balance });
 
-    await patch(uid, idToken, { jobs: { mapValue: { fields: { [jobId]: enc({ status: 'running', mode, at: iso() }) } } } }, [`jobs.${seg(jobId)}`]).catch(() => null);
+    // One generation at a time per account, so firing many requests at once
+    // can't produce several results for the price of one.
+    const busy = Object.keys(d.jobs || {}).some((k) => {
+      const j = d.jobs[k];
+      return k !== jobId && j && j.status === 'running' && now() - Date.parse(j.at || 0) < 180000;
+    });
+    if (busy) return reply(409, { status: 'busy', error: 'Another generation is still running. Please wait for it to finish.' });
+    const mark = await patch(uid, dbTok, { jobs: { mapValue: { fields: { [jobId]: enc({ status: 'running', mode, at: iso() }) } } } }, [`jobs.${seg(jobId)}`], raw.updateTime).catch(() => null);
+    if (mark && !mark.ok && (mark.status === 400 || mark.status === 409)) {
+      return reply(409, { status: 'busy', error: 'Another generation just started. Please wait for it to finish.' });
+    }
 
     let results;
     try {
@@ -1071,7 +1087,7 @@ function createHandler(deps = {}) {
       let msg = (e && e.publicMessage) || 'Something went wrong. Please try again. You were not charged.';
       if (!/You were not charged\.$/.test(msg)) msg = msg.replace(/\s*$/, ' You were not charged.');
       if (!(e && e.publicMessage)) log.error('generate failed', e);
-      await patch(uid, idToken, { jobs: { mapValue: { fields: { [jobId]: enc({ status: 'error', mode, at: iso(), error: msg }) } } } }, [`jobs.${seg(jobId)}`]).catch(() => null);
+      await patch(uid, dbTok, { jobs: { mapValue: { fields: { [jobId]: enc({ status: 'error', mode, at: iso(), error: msg }) } } } }, [`jobs.${seg(jobId)}`]).catch(() => null);
       return reply(502, { status: 'error', error: msg });
     }
 
@@ -1089,7 +1105,7 @@ function createHandler(deps = {}) {
       entry.letterTemplate = LETTER_STYLES[body.letterTemplate] ? body.letterTemplate : 'direct';
     }
 
-    const committed = await commit(uid, idToken, jobId, cost, entry).catch((e) => { log.error('commit threw', e); return { ok: false }; });
+    const committed = await commit(uid, dbTok, jobId, cost, entry).catch((e) => { log.error('commit threw', e); return { ok: false }; });
     if (!committed.ok) {
       log.error('delivered without charging (commit failed)', uid, jobId);
       return reply(200, { status: 'done', jobId, results, balance, uncharged: true });

@@ -314,19 +314,21 @@ function encodeEmail(email) {
 app.post('/webhook', express.raw({ type: 'application/json' }), async (req, res) => {
   let event;
 
-  if (STRIPE_WEBHOOK_SECRET) {
-    try {
-      event = stripe.webhooks.constructEvent(
-        req.body,
-        req.headers['stripe-signature'],
-        STRIPE_WEBHOOK_SECRET
-      );
-    } catch (err) {
-      console.error('Webhook signature failed:', err.message);
-      return res.status(400).send('Webhook Error');
-    }
-  } else {
-    event = JSON.parse(req.body);
+  // Never accept an unsigned event: without the signing secret anyone could post
+  // a fake "payment succeeded" and give themselves a plan or credits.
+  if (!STRIPE_WEBHOOK_SECRET) {
+    console.error('STRIPE_WEBHOOK_SECRET is not set; refusing webhook');
+    return res.status(500).send('Webhook not configured');
+  }
+  try {
+    event = stripe.webhooks.constructEvent(
+      req.body,
+      req.headers['stripe-signature'],
+      STRIPE_WEBHOOK_SECRET
+    );
+  } catch (err) {
+    console.error('Webhook signature failed:', err.message);
+    return res.status(400).send('Webhook Error');
   }
 
   console.log('Event:', event.type);
@@ -356,7 +358,19 @@ app.post('/webhook', express.raw({ type: 'application/json' }), async (req, res)
 });
 
 const registerGenerateV2 = require('./generateV2');
-registerGenerateV2(app);
+// v2 reads and writes credits with the server's own admin token, so Firestore
+// rules can forbid users from ever touching their credits themselves.
+registerGenerateV2(app, { adminToken: getFirebaseAdminToken });
+
+// Simple per-user limit for the legacy /generate endpoint.
+const _v1Hits = new Map();
+function v1RateLimited(uid) {
+  const t = Date.now();
+  const hits = (_v1Hits.get(uid) || []).filter((x) => t - x < 3600000);
+  hits.push(t);
+  _v1Hits.set(uid, hits);
+  return hits.length > 20;
+}
 
 app.use(express.json({ limit: '1mb' }));
 
@@ -395,6 +409,22 @@ app.post('/generate', async (req, res) => {
     if (!verify.ok) {
       return res.status(401).json({ error: 'Your session expired. Please sign out and back in.' });
     }
+    const v1uid = (await verify.json()).users?.[0]?.localId;
+    if (!v1uid) {
+      return res.status(401).json({ error: 'Your session expired. Please sign out and back in.' });
+    }
+
+    // This endpoint does not charge credits, so it must not become a free,
+    // unlimited AI for anyone who makes an account: cap it per user and only
+    // serve accounts that still have credits.
+    if (v1RateLimited(v1uid)) {
+      return res.status(429).json({ error: 'Too many requests. Please wait a bit and try again.' });
+    }
+    const v1doc = await applyMonthlyDrip(v1uid, await getFirebaseAdminToken());
+    const v1balance = parseInt(v1doc?.fields?.credits?.integerValue || '0', 10) || 0;
+    if (!v1doc || v1balance <= 0) {
+      return res.status(402).json({ error: 'You are out of credits.' });
+    }
 
     const anthropicRes = await fetch('https://api.anthropic.com/v1/messages', {
       method: 'POST',
@@ -405,8 +435,8 @@ app.post('/generate', async (req, res) => {
       },
       body: JSON.stringify({
         model: 'claude-sonnet-4-6',
-        max_tokens: Math.min(Number(maxTokens) || 1500, 4000),
-        messages: [{ role: 'user', content: prompt.slice(0, 20000) }],
+        max_tokens: Math.min(Number(maxTokens) || 1500, 2500),
+        messages: [{ role: 'user', content: prompt.slice(0, 12000) }],
       }),
     });
 
@@ -458,7 +488,13 @@ app.post('/checkout', async (req, res) => {
   try {
     const { kind, id, origin, interval } = req.body || {};
     const billing = interval === 'year' ? 'year' : 'month';
-    const site = origin || 'https://linkedai-ff45f.web.app';
+    // Only send buyers back to our own site after payment.
+    const ALLOWED_ORIGINS = [
+      'https://linkedai-ff45f.web.app',
+      'https://linkedai-ff45f.firebaseapp.com',
+      'chrome-extension://pjbdjikbmncplbhiljcdipkhoidklngp',
+    ];
+    const site = ALLOWED_ORIGINS.includes(origin) ? origin : 'https://linkedai-ff45f.web.app';
 
     const idToken = (req.headers.authorization || '').replace('Bearer ', '').trim();
     if (!idToken) return res.status(401).json({ error: 'Please sign in first.' });
