@@ -17,6 +17,8 @@
 //   AFFILIATE_BACKEND_URL      this server's public URL (default https://linkedai-backend.onrender.com)
 //   STRIPE_AFFILIATE_WEBHOOK_SECRET  signing secret ("whsec_...") of the SECOND Stripe webhook (/affiliate/webhook)
 //   AFFILIATE_HOLD_DAYS        days a commission is held before it can be paid (default 30)
+//   AFFILIATE_MIN_PAYOUT       pay an affiliate once their ready balance reaches this (default 140, in the settlement currency)
+//   AFFILIATE_CRON_TOKEN       long random string; the Oracle server sends it to /affiliate/daily once a day
 
 const express = require('express');
 const crypto = require('crypto');
@@ -520,6 +522,95 @@ module.exports = function registerAffiliate(app, { stripe, adminToken }) {
       // 500 makes Stripe retry later; every write above is safe to repeat.
       console.error('Affiliate webhook error:', err.message);
       res.status(500).send('retry');
+    }
+  });
+
+  // ---- 7. Daily job: held -> ready after the hold, then pay everyone at/over the minimum (minus clawbacks) ----
+  // Called once a day by the Oracle server:  POST /affiliate/daily  (Authorization: Bearer AFFILIATE_CRON_TOKEN)
+  // Add ?dry=1 to see what WOULD happen without moving money.
+  function cronOk(req) {
+    const want = process.env.AFFILIATE_CRON_TOKEN || '';
+    const got = (req.headers.authorization || '').replace('Bearer ', '').trim();
+    return want.length >= 16 && got.length === want.length && crypto.timingSafeEqual(Buffer.from(got), Buffer.from(want));
+  }
+
+  let _dailyRunning = false;
+  app.post('/affiliate/daily', async (req, res) => {
+    if (!cronOk(req)) return res.status(401).json({ error: 'unauthorized' });
+    if (_dailyRunning) return res.status(409).json({ error: 'already running' });
+    _dailyRunning = true;
+    const dry = req.query.dry === '1';
+    const now = new Date();
+    const today = now.toISOString().slice(0, 10);
+    const minCents = Math.round(Number(process.env.AFFILIATE_MIN_PAYOUT || 140) * 100);
+    const report = { dry, madeReady: 0, payouts: [], skipped: [] };
+    try {
+      // 1) held -> ready once the hold is over
+      for (const c of await db.where('commissions', 'status', 'held', 5000)) {
+        if (c.availableAt && new Date(c.availableAt) <= now && c.amount > 0) {
+          if (!dry) await db.patch(`commissions/${c.id}`, { status: 'ready', updatedAt: now.toISOString() });
+          c.status = 'ready';
+          report.madeReady++;
+        }
+      }
+      // 2) group ready commissions and open clawbacks by affiliate + currency
+      const ready = (await db.where('commissions', 'status', 'ready', 5000)).filter(c => c.amount > 0);
+      if (dry) ready.push(...(await db.where('commissions', 'status', 'held', 5000)).filter(c => c.availableAt && new Date(c.availableAt) <= now && c.amount > 0));
+      const claws = await db.where('commissions', 'status', 'clawback', 5000);
+      const groups = new Map();
+      for (const c of [...ready, ...claws]) {
+        const k = `${c.affiliateUid}|${c.currency}`;
+        if (!groups.has(k)) groups.set(k, []);
+        groups.get(k).push(c);
+      }
+      for (const [k, items] of groups) {
+        const [affUid, currency] = k.split('|');
+        const net = items.reduce((n, c) => n + c.amount, 0);
+        if (net < minCents) { report.skipped.push({ affUid, currency, net, why: 'under minimum' }); continue; }
+        const aff = await db.get(`affiliates/${affUid}`);
+        if (!aff?.stripeAccountId) { report.skipped.push({ affUid, net, why: 'no Stripe account' }); continue; }
+        if (aff.status === 'blocked') { report.skipped.push({ affUid, net, why: 'blocked' }); continue; }
+        const payoutId = `${affUid}_${currency}_${today}`;
+        if (dry) { report.payouts.push({ affUid, currency, amount: net, items: items.length, dry: true }); continue; }
+
+        // The payout record is written BEFORE the transfer, and the transfer uses it as its idempotency key,
+        // so a crash or a second run the same day can never pay twice.
+        const isNew = await db.create(`affiliatePayouts/${payoutId}`, {
+          affiliateUid: affUid, currency, amount: net, status: 'pending', commissionIds: items.map(c => c.id),
+          destination: aff.stripeAccountId, createdAt: now.toISOString(),
+        });
+        let rec = isNew ? null : await db.get(`affiliatePayouts/${payoutId}`);
+        if (rec && rec.status !== 'pending') { report.skipped.push({ affUid, why: `already ${rec.status} today` }); continue; }
+        const ids = rec ? rec.commissionIds : items.map(c => c.id);
+        const amount = rec ? rec.amount : net;
+        try {
+          const tr = await stripe.transfers.create({
+            amount, currency, destination: rec ? rec.destination : aff.stripeAccountId,
+            description: 'LinkedAI affiliate commission', metadata: { payoutId, affiliateUid: affUid },
+          }, { idempotencyKey: `aff-payout-${payoutId}` });
+          for (const id of ids) {
+            const c = items.find(x => x.id === id);
+            await db.patch(`commissions/${id}`, c && c.status === 'clawback'
+              ? { status: 'settled', payoutId, updatedAt: now.toISOString() }
+              : { status: 'paid', payoutId, paidAt: now.toISOString(), updatedAt: now.toISOString() });
+          }
+          await db.patch(`affiliatePayouts/${payoutId}`, { status: 'paid', transferId: tr.id, paidAt: now.toISOString() });
+          report.payouts.push({ affUid, currency, amount, transferId: tr.id });
+          console.log(`Affiliate payout ${payoutId}: ${amount} ${currency} -> ${tr.id}`);
+        } catch (err) {
+          // e.g. not enough available balance yet; commissions stay "ready" and tomorrow's run tries again
+          await db.patch(`affiliatePayouts/${payoutId}`, { status: 'failed', error: String(err.message).slice(0, 300) });
+          report.skipped.push({ affUid, amount, why: 'transfer failed: ' + String(err.message).slice(0, 150) });
+          console.error(`Affiliate payout ${payoutId} failed:`, err.message);
+        }
+      }
+      console.log(`Affiliate daily: ${report.madeReady} made ready, ${report.payouts.length} payouts, ${report.skipped.length} skipped${dry ? ' (dry run)' : ''}`);
+      res.json(report);
+    } catch (err) {
+      console.error('Affiliate daily error:', err.message);
+      res.status(500).json({ error: err.message, report });
+    } finally {
+      _dailyRunning = false;
     }
   });
 
