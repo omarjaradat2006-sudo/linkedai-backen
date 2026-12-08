@@ -15,6 +15,8 @@
 //   AFFILIATE_RATE             commission % for NEW referrals (default 50); existing referrals keep theirs
 //   AFFILIATE_SITE_URL         website the affiliate is sent back to (default https://linkedai-ff45f.web.app)
 //   AFFILIATE_BACKEND_URL      this server's public URL (default https://linkedai-backend.onrender.com)
+//   STRIPE_AFFILIATE_WEBHOOK_SECRET  signing secret ("whsec_...") of the SECOND Stripe webhook (/affiliate/webhook)
+//   AFFILIATE_HOLD_DAYS        days a commission is held before it can be paid (default 30)
 
 const express = require('express');
 const crypto = require('crypto');
@@ -392,6 +394,132 @@ module.exports = function registerAffiliate(app, { stripe, adminToken }) {
     } catch (err) {
       console.error('affiliate me error:', err.message);
       fail(res, 500, 'Could not load your affiliate stats.');
+    }
+  });
+
+  // ---- 6. Affiliate webhook (a SECOND Stripe webhook; the original /webhook is untouched) ----
+  // Listens to: charge.succeeded, charge.refunded, charge.dispute.created
+  // Every charge is re-read through the API so the shape doesn't depend on the webhook's API version.
+  const HOLD_DAYS = () => Number(process.env.AFFILIATE_HOLD_DAYS || 30);
+  const addMonths = (d, n) => { const x = new Date(d); const day = x.getUTCDate(); x.setUTCMonth(x.getUTCMonth() + n); if (x.getUTCDate() < day) x.setUTCDate(0); return x; };
+
+  // Which LinkedAI user paid, and how much of it was tax? Returns null for anything that isn't a LinkedAI checkout
+  // (e.g. Growth Architect payments on the same Stripe account).
+  async function linkedaiPayment(charge) {
+    if (charge.invoice) {
+      const inv = await stripe.invoices.retrieve(typeof charge.invoice === 'string' ? charge.invoice : charge.invoice.id, { expand: ['subscription'] });
+      const sub = inv.subscription && typeof inv.subscription === 'object' ? inv.subscription : null;
+      const uid = sub?.metadata?.uid;
+      if (!uid || !sub.metadata.plan) return null;          // only subscriptions made by LinkedAI's /checkout
+      return { uid, kind: 'subscription', tax: inv.tax || 0 };
+    }
+    if (!charge.payment_intent) return null;
+    const pi = typeof charge.payment_intent === 'string' ? charge.payment_intent : charge.payment_intent.id;
+    const sessions = await stripe.checkout.sessions.list({ payment_intent: pi, limit: 1 });
+    const sess = sessions.data[0];
+    if (!sess || sess.metadata?.kind !== 'topup' || !sess.metadata?.uid) return null; // only LinkedAI credit packs
+    return { uid: sess.metadata.uid, kind: 'topup', tax: sess.total_details?.amount_tax || 0 };
+  }
+
+  async function onChargeSucceeded(chargeId) {
+    const charge = await stripe.charges.retrieve(chargeId, { expand: ['balance_transaction'] });
+    if (!charge.paid || charge.status !== 'succeeded') return 'not paid';
+    if (await db.get(`commissions/${charge.id}`)) return 'already recorded';
+    const pay = await linkedaiPayment(charge);
+    if (!pay) return 'not a LinkedAI payment';
+    const ref = await db.get(`referrals/${pay.uid}`);
+    if (!ref) return 'not referred';
+    const aff = await db.get(`affiliates/${ref.affiliateUid}`);
+    if (!aff || aff.status === 'blocked') return 'affiliate missing or blocked';
+
+    // Self-referral check again at payment time: the paying Stripe customer must not belong to the affiliate.
+    if (charge.customer && (aff.stripeCustomerIds || []).includes(charge.customer)) return 'self (same Stripe customer)';
+    const payerEmail = normEmail(charge.billing_details?.email || charge.receipt_email || '');
+    if (payerEmail && aff.emailNorm && payerEmail === aff.emailNorm) return 'self (same email)';
+
+    // First 12 months from the first payment only.
+    const paidAt = new Date(charge.created * 1000);
+    let endsAt = ref.endsAt ? new Date(ref.endsAt) : null;
+    if (!ref.firstPaidAt) {
+      endsAt = addMonths(paidAt, 12);
+      await db.patch(`referrals/${pay.uid}`, { firstPaidAt: paidAt.toISOString(), endsAt: endsAt.toISOString(),
+        stripeCustomerIds: [...new Set([...(ref.stripeCustomerIds || []), charge.customer].filter(Boolean))] });
+    }
+    if (endsAt && paidAt > endsAt) return 'past 12 months';
+
+    // Amount actually paid, in the currency it settled in, with tax taken out (discounts are already excluded).
+    const bt = charge.balance_transaction;
+    const settled = bt && typeof bt === 'object' ? bt.amount : charge.amount;
+    const currency = bt && typeof bt === 'object' ? bt.currency : charge.currency;
+    const taxShare = charge.amount > 0 ? Math.min(1, Math.max(0, pay.tax / charge.amount)) : 0;
+    const base = Math.round(settled * (1 - taxShare));
+    const rate = Number(ref.rate || 50);
+    const amount = Math.floor(base * rate / 100);
+    if (amount <= 0) return 'zero';
+
+    const created = await db.create(`commissions/${charge.id}`, {
+      affiliateUid: ref.affiliateUid, referralUid: pay.uid, chargeId: charge.id, kind: pay.kind,
+      base, rate, amount, originalAmount: amount, currency, status: 'held',
+      availableAt: new Date(Date.now() + HOLD_DAYS() * 86400000).toISOString(),
+      clawedBack: 0, createdAt: new Date().toISOString(),
+    });
+    return created ? `held ${amount} ${currency}` : 'already recorded';
+  }
+
+  // A refund (fraction 0..1 of the charge) or a chargeback (fraction 1).
+  async function onMoneyBack(chargeId, fraction, why) {
+    const c = await db.get(`commissions/${chargeId}`);
+    if (!c) return 'no commission';
+    const owedBack = Math.round(c.originalAmount * Math.min(1, fraction));
+    const now = new Date().toISOString();
+    if (c.status === 'held' || c.status === 'ready') {
+      // not paid out yet: shrink or cancel it
+      const left = c.originalAmount - owedBack;
+      await db.patch(`commissions/${chargeId}`, left > 0
+        ? { amount: left, updatedAt: now, note: `${why}: reduced` }
+        : { amount: 0, status: 'cancelled', updatedAt: now, note: `${why}: cancelled` });
+      return left > 0 ? `reduced to ${left}` : 'cancelled';
+    }
+    if (c.status === 'paid') {
+      // already paid: take it back from the next payout
+      const more = owedBack - (c.clawedBack || 0);
+      if (more <= 0) return 'nothing more to claw back';
+      await db.create(`commissions/${chargeId}_cb_${owedBack}`, {
+        affiliateUid: c.affiliateUid, referralUid: c.referralUid, chargeId, kind: 'clawback',
+        amount: -more, currency: c.currency, status: 'clawback', reason: why, createdAt: now,
+      });
+      await db.patch(`commissions/${chargeId}`, { clawedBack: owedBack, updatedAt: now });
+      return `clawback ${more}`;
+    }
+    return `left as ${c.status}`;
+  }
+
+  app.post('/affiliate/webhook', express.raw({ type: 'application/json' }), async (req, res) => {
+    const secret = process.env.STRIPE_AFFILIATE_WEBHOOK_SECRET;
+    if (!secret) return res.status(500).send('Affiliate webhook not configured');
+    let event;
+    try {
+      event = stripe.webhooks.constructEvent(req.body, req.headers['stripe-signature'], secret);
+    } catch (err) {
+      console.error('Affiliate webhook signature failed:', err.message);
+      return res.status(400).send('Webhook Error');
+    }
+    try {
+      const o = event.data.object;
+      let result = 'ignored';
+      if (event.type === 'charge.succeeded') result = await onChargeSucceeded(o.id);
+      else if (event.type === 'charge.refunded') {
+        const ch = await stripe.charges.retrieve(o.id);
+        result = await onMoneyBack(ch.id, ch.amount ? ch.amount_refunded / ch.amount : 1, 'refund');
+      } else if (event.type === 'charge.dispute.created') {
+        result = await onMoneyBack(typeof o.charge === 'string' ? o.charge : o.charge?.id, 1, 'chargeback');
+      }
+      console.log(`Affiliate webhook ${event.type}: ${result}`);
+      res.json({ received: true });
+    } catch (err) {
+      // 500 makes Stripe retry later; every write above is safe to repeat.
+      console.error('Affiliate webhook error:', err.message);
+      res.status(500).send('retry');
     }
   });
 
