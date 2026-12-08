@@ -362,6 +362,9 @@ const registerGenerateV2 = require('./generateV2');
 // rules can forbid users from ever touching their credits themselves.
 registerGenerateV2(app, { adminToken: getFirebaseAdminToken });
 
+// Affiliate program (separate routes and collections; does not touch checkout or /webhook).
+require('./affiliate.cjs')(app, { stripe, adminToken: getFirebaseAdminToken });
+
 // Simple per-user limit for the legacy /generate endpoint.
 const _v1Hits = new Map();
 function v1RateLimited(uid) {
