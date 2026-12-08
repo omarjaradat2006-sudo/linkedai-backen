@@ -10,8 +10,7 @@
 // Only the server's service account reads or writes these; the website goes through the routes below.
 //
 // Env vars (set on Render):
-//   STRIPE_CONNECT_CLIENT_ID   live "ca_..." client ID from Stripe Connect > Onboarding options > OAuth
-//   AFFILIATE_STATE_SECRET     any long random string (signs the Stripe login round trip)
+//   AFFILIATE_STATE_SECRET     any long random string (signs the Stripe onboarding round trip)
 //   AFFILIATE_RATE             commission % for NEW referrals (default 50); existing referrals keep theirs
 //   AFFILIATE_SITE_URL         website the affiliate is sent back to (default https://linkedai-ff45f.web.app)
 //   AFFILIATE_BACKEND_URL      this server's public URL (default https://linkedai-backend.onrender.com)
@@ -26,7 +25,6 @@ const fetch = require('node-fetch');
 
 const SITE = (process.env.AFFILIATE_SITE_URL || 'https://linkedai-ff45f.web.app').replace(/\/$/, '');
 const BACKEND = (process.env.AFFILIATE_BACKEND_URL || 'https://linkedai-backend.onrender.com').replace(/\/$/, '');
-const CALLBACK = `${BACKEND}/affiliate/stripe/callback`;
 const NEW_ACCOUNT_DAYS = 60;
 // Stripe only allows transfers from a Canadian platform to accounts in these places.
 const EEA = ['AT', 'BE', 'BG', 'HR', 'CY', 'CZ', 'DK', 'EE', 'FI', 'FR', 'DE', 'GR', 'HU', 'IS', 'IE', 'IT', 'LV', 'LI',
@@ -205,58 +203,104 @@ module.exports = function registerAffiliate(app, { stripe, adminToken }) {
   const json = express.json({ limit: '20kb' });
   const fail = (res, code, error) => res.status(code).json({ error });
 
-  // ---- 1. "Log in with Stripe": send the affiliate to Stripe; they come back to /callback ----
-  app.get('/affiliate/stripe/connect', async (req, res) => {
+  // ---- 1. Payout setup with Stripe Express: Stripe's own short, branded page (name, birth date, bank). ----
+  // We never see bank details. Payouts go to the affiliate's Express account; Stripe pays their bank.
+  async function expressStatus(acctId) {
+    const a = await stripe.accounts.retrieve(acctId);
+    return {
+      detailsSubmitted: !!a.details_submitted,
+      payoutsReady: a.capabilities?.transfers === 'active' && !!a.payouts_enabled,
+      country: a.country,
+    };
+  }
+  async function onboardingLink(uid, acctId) {
+    const state = encodeURIComponent(signState(uid));
+    const link = await stripe.accountLinks.create({
+      account: acctId,
+      type: 'account_onboarding',
+      refresh_url: `${BACKEND}/affiliate/stripe/refresh?state=${state}`,
+      return_url: `${BACKEND}/affiliate/stripe/return?state=${state}`,
+    });
+    return link.url;
+  }
+
+  app.post('/affiliate/stripe/connect', json, async (req, res) => {
     try {
       const user = await signedInUser(req);
       if (!user) return fail(res, 401, 'Please sign in first.');
-      if (!process.env.STRIPE_CONNECT_CLIENT_ID) return fail(res, 500, 'Affiliate program is not set up yet.');
-      const url = stripe.oauth.authorizeUrl({
-        response_type: 'code',
-        client_id: process.env.STRIPE_CONNECT_CLIENT_ID,
-        scope: 'read_write',
-        redirect_uri: CALLBACK,
-        state: signState(user.uid),
-        stripe_user: { email: user.email },
-      });
-      res.json({ url });
+      let aff = await db.get(`affiliates/${user.uid}`);
+      if (aff?.status === 'blocked') return fail(res, 403, 'This affiliate account is paused. Contact support.');
+      let acctId = aff?.stripeAccountId;
+      if (!acctId) {
+        const country = String(req.body?.country || '').toUpperCase();
+        if (!PAYABLE_COUNTRIES.has(country)) return fail(res, 400, 'Choose the country you live in (Canada, the US, the UK, the EEA or Switzerland).');
+        const acct = await stripe.accounts.create({
+          type: 'express',
+          country,
+          email: user.email,
+          business_type: 'individual',
+          capabilities: { transfers: { requested: true } },
+          business_profile: { product_description: 'LinkedAI affiliate: receives referral commissions' },
+          metadata: { uid: user.uid, program: 'linkedai-affiliate' },
+        }, { idempotencyKey: `aff-express-${user.uid}` });
+        acctId = acct.id;
+        const now = new Date().toISOString();
+        if (aff) await db.patch(`affiliates/${user.uid}`, { stripeAccountId: acctId, stripeCountry: country, updatedAt: now });
+        else await db.create(`affiliates/${user.uid}`, {
+          uid: user.uid, code: null, stripeAccountId: acctId, stripeCountry: country, stripeReady: false,
+          status: 'active', createdAt: now, updatedAt: now,
+        });
+        console.log(`Affiliate ${user.uid} started Stripe Express (${country})`);
+      }
+      res.json({ url: await onboardingLink(user.uid, acctId) });
     } catch (err) {
       console.error('affiliate connect error:', err.message);
-      fail(res, 500, 'Could not start the Stripe login. Please try again.');
+      fail(res, 500, 'Could not open Stripe. Please try again.');
     }
   });
 
-  app.get('/affiliate/stripe/callback', async (req, res) => {
+  // Stripe sends the affiliate back here when they finish (or leave) the Stripe page.
+  app.get('/affiliate/stripe/return', async (req, res) => {
     const back = (q) => res.redirect(`${SITE}/affiliate.html?stripe=${q}`);
     try {
-      if (req.query.error) return back('cancelled');
       const s = readState(req.query.state);
-      if (!s || !req.query.code) return back('expired');
-      const tok = await stripe.oauth.token({ grant_type: 'authorization_code', code: String(req.query.code) });
-      const acctId = tok.stripe_user_id;
-      const acct = await stripe.accounts.retrieve(acctId);
-      if (!PAYABLE_COUNTRIES.has(acct.country)) {
-        await stripe.oauth.deauthorize({ client_id: process.env.STRIPE_CONNECT_CLIENT_ID, stripe_user_id: acctId }).catch(() => {});
-        return back('country');
-      }
-      // one Stripe account can belong to only one affiliate
-      const taken = (await db.where('affiliates', 'stripeAccountId', acctId, 2)).find(a => a.id !== s.uid);
-      if (taken) return back('taken');
-      const now = new Date().toISOString();
-      const existing = await db.get(`affiliates/${s.uid}`);
-      if (existing) {
-        await db.patch(`affiliates/${s.uid}`, { stripeAccountId: acctId, stripeCountry: acct.country, stripeConnectedAt: now, updatedAt: now });
-      } else {
-        await db.create(`affiliates/${s.uid}`, {
-          uid: s.uid, code: null, stripeAccountId: acctId, stripeCountry: acct.country,
-          stripeConnectedAt: now, status: 'active', createdAt: now, updatedAt: now,
-        });
-      }
-      console.log(`Affiliate ${s.uid} connected Stripe (${acct.country})`);
-      back('connected');
+      if (!s) return back('expired');
+      const aff = await db.get(`affiliates/${s.uid}`);
+      if (!aff?.stripeAccountId) return back('error');
+      const st = await expressStatus(aff.stripeAccountId);
+      await db.patch(`affiliates/${s.uid}`, { stripeReady: st.detailsSubmitted, stripePayoutsReady: st.payoutsReady, updatedAt: new Date().toISOString() });
+      back(st.detailsSubmitted ? 'connected' : 'unfinished');
     } catch (err) {
-      console.error('affiliate callback error:', err.message);
+      console.error('affiliate return error:', err.message);
       back('error');
+    }
+  });
+
+  // The Stripe link expired before they finished: make a fresh one.
+  app.get('/affiliate/stripe/refresh', async (req, res) => {
+    try {
+      const s = readState(req.query.state);
+      const aff = s && await db.get(`affiliates/${s.uid}`);
+      if (!aff?.stripeAccountId) return res.redirect(`${SITE}/affiliate.html?stripe=expired`);
+      res.redirect(await onboardingLink(s.uid, aff.stripeAccountId));
+    } catch (err) {
+      console.error('affiliate refresh error:', err.message);
+      res.redirect(`${SITE}/affiliate.html?stripe=error`);
+    }
+  });
+
+  // Open the affiliate's own small Stripe dashboard (payouts, bank details).
+  app.post('/affiliate/stripe/dashboard', json, async (req, res) => {
+    try {
+      const user = await signedInUser(req);
+      if (!user) return fail(res, 401, 'Please sign in first.');
+      const aff = await db.get(`affiliates/${user.uid}`);
+      if (!aff?.stripeAccountId) return fail(res, 400, 'Set up payouts first.');
+      const link = await stripe.accounts.createLoginLink(aff.stripeAccountId);
+      res.json({ url: link.url });
+    } catch (err) {
+      console.error('affiliate dashboard error:', err.message);
+      fail(res, 500, 'Finish your Stripe payout setup first, then try again.');
     }
   });
 
@@ -266,7 +310,12 @@ module.exports = function registerAffiliate(app, { stripe, adminToken }) {
       const user = await signedInUser(req);
       if (!user) return fail(res, 401, 'Please sign in first.');
       const aff = await db.get(`affiliates/${user.uid}`);
-      if (!aff?.stripeAccountId) return fail(res, 400, 'Log in with Stripe first, then generate your link.');
+      if (!aff?.stripeAccountId) return fail(res, 400, 'Set up payouts with Stripe first, then generate your link.');
+      if (!aff.stripeReady) {
+        const st = await expressStatus(aff.stripeAccountId);
+        if (!st.detailsSubmitted) return fail(res, 400, 'Finish your Stripe payout setup first, then generate your link.');
+        await db.patch(`affiliates/${user.uid}`, { stripeReady: true, stripePayoutsReady: st.payoutsReady });
+      }
       if (aff.status === 'blocked') return fail(res, 403, 'This affiliate account is paused. Contact support.');
       if (aff.code) return res.json({ code: aff.code, link: `${SITE}/?ref=${aff.code}` });
 
@@ -363,7 +412,12 @@ module.exports = function registerAffiliate(app, { stripe, adminToken }) {
         holdDays: Number(process.env.AFFILIATE_HOLD_DAYS || 30),
         payableCountries: [...PAYABLE_COUNTRIES],
       };
-      if (!aff) return res.json({ ...base, stripeConnected: false, joined: false });
+      if (!aff) return res.json({ ...base, stripeStarted: false, stripeConnected: false, joined: false });
+      if (aff.stripeAccountId && !aff.stripeReady) {
+        // they may have finished on Stripe without coming back through our return page
+        const st = await expressStatus(aff.stripeAccountId).catch(() => null);
+        if (st?.detailsSubmitted) { aff.stripeReady = true; await db.patch(`affiliates/${user.uid}`, { stripeReady: true, stripePayoutsReady: st.payoutsReady }); }
+      }
 
       const [codeDoc, refs, comms, payouts] = await Promise.all([
         aff.code ? db.get(`affiliateCodes/${aff.code}`) : null,
@@ -375,7 +429,8 @@ module.exports = function registerAffiliate(app, { stripe, adminToken }) {
       const currency = (comms[0]?.currency || 'cad').toUpperCase();
       res.json({
         ...base,
-        stripeConnected: !!aff.stripeAccountId,
+        stripeStarted: !!aff.stripeAccountId,
+        stripeConnected: !!aff.stripeReady,
         joined: !!aff.code,
         code: aff.code || null,
         link: aff.code ? `${SITE}/?ref=${aff.code}` : null,
@@ -570,6 +625,8 @@ module.exports = function registerAffiliate(app, { stripe, adminToken }) {
         const aff = await db.get(`affiliates/${affUid}`);
         if (!aff?.stripeAccountId) { report.skipped.push({ affUid, net, why: 'no Stripe account' }); continue; }
         if (aff.status === 'blocked') { report.skipped.push({ affUid, net, why: 'blocked' }); continue; }
+        const st = await expressStatus(aff.stripeAccountId).catch(() => null);
+        if (!st?.payoutsReady) { report.skipped.push({ affUid, net, why: 'Stripe payout setup not finished' }); continue; }
         const payoutId = `${affUid}_${currency}_${today}`;
         if (dry) { report.payouts.push({ affUid, currency, amount: net, items: items.length, dry: true }); continue; }
 
