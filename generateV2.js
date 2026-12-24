@@ -41,7 +41,7 @@ const HISTORY_KEEP = 40;
 const JOBS_KEEP = 25;
 
 const MODE_SETTINGS = {
-  resume:      { maxTokens: 3200, temperature: 0.5 },
+  resume:      { maxTokens: 3600, temperature: 0.5 },
   coverletter: { maxTokens: 1600, temperature: 0.7 },
   outreach:    { maxTokens: 1200, temperature: 0.8 },
   optimizer:   { maxTokens: 1800, temperature: 0.6 },
@@ -93,6 +93,7 @@ function seg(k) { return /^[A-Za-z_][A-Za-z_0-9]*$/.test(k) ? k : '`' + String(k
 // single `education` string. Reading the wrong names is what produced
 // "? – Present" and an invented "High School Diploma or Equivalent".
 // ---------------------------------------------------------------------------
+const { OWN_BUSINESS } = require('./profileAssist');
 function str(v) { return v == null ? '' : String(v).replace(/\s+/g, ' ').trim(); }
 
 function normalizeProfile(p) {
@@ -291,22 +292,25 @@ ${jobsBlock(profile)}
 WRITE
 1. "headline": the job title ONLY, for example "Warehouse Specialist". Nothing else: no certifications, licences, skills, separators (" · ", "|", "•") or numbers. Certifications belong in the certifications section, never in the headline.
 2. "summary": 2 to 3 sentences, 55 words at most. Who they are professionally, what they have actually done that matters for this posting, and what they bring. Write it without the candidate's name and without "he", "she", "his", "her" or "I": start from the role, for example "Warehouse professional with..." and never "${profile.name || 'Name'} is a warehouse professional... He holds...". Mention the target company at most once, and only if it reads naturally.
-3. "experience": one entry for EVERY job in the work history, ordered by relevance to the posting. Each entry: {"jobIndex": <number>, "title": "...", "company": "...", "bullets": [...]}.
-   - The resume must fill a full page. Give the most relevant job 5 to 7 bullets and every other job 3 to 5.
+3. "matches": BEFORE writing, compare every job and every listed skill with what the posting asks for. One entry per job: {"jobIndex": <number>, "fit": "strong" | "some" | "low", "evidence": ["what the candidate says they did or can do that the posting asks for"]}. Judge by the work itself, not the title or how impressive it sounds. Use "strong" only when the candidate's own words show the main work of the posting.
+4. "experience": one entry for EVERY job in the work history, ordered by relevance to the posting. Each entry: {"jobIndex": <number>, "title": "...", "company": "...", "bullets": [...]}.
+   - Space follows fit. "strong": 5 to 7 bullets, specific, each tied to something the posting asks for and naming the actual work, product or type of customer the candidate described. "some": 3 or 4 bullets on the overlapping parts. "low": 1 or 2 short, plain bullets, kept only so there is no gap in the history.
+   - Aim for a full page, but never pad a job that does not fit, and never stretch one to make it look like it fits.
    - Each bullet is one sentence of roughly 10 to 26 words; vary the lengths. Start with a strong past-tense verb (present tense for the current job), never "I", and never start two bullets in a row with the same verb.
-   - Build the bullets from, in order: (a) every duty the candidate mentioned, each as its own bullet; (b) how that work is normally carried out in that exact role; (c) the standard everyday duties that anyone holding that exact job title at that kind of employer performs, described plainly and without exaggeration. When the candidate's own description is short, lean on (b) and (c) so the page is full.
+   - A job WITH a description: build every bullet only from the candidate's own words and listed skills. Split, combine, reorder and reword them for this posting. Do not add duties they did not mention.
+   - A job with "(no description)": if it is an ordinary job (cashier, server, warehouse associate), write at most 3 plain bullets of the most basic duties of that exact title. If it is the candidate's own business, or you cannot tell what the work was, return "bullets": [].
    - NEVER add: numbers they did not give, supervisory or management duties, promotions, awards, named software or systems, licences or certifications, or equipment that needs a licence or certification (such as a forklift) unless it appears in their skills or certifications.
    - Use the posting's vocabulary where it truly describes the work.
    - Fix obvious capitalisation or spelling in job titles and company names, but never change what a title means.
-4. "skills": 10 to 14 short items: skills the candidate listed, plus skills that are part of the everyday work of a job they held. Phrase them in the posting's terms when equivalent. Most relevant first. Never add a licence, certification or named software they did not list, and never add a skill only because the posting asks for it.
-5. "highlights": 0 to 3 short lines taken ONLY from their achievements and other information (for example languages or awards). Use an empty list if there is nothing. Do not repeat certifications here.
-6. "certifications": ONLY the certifications listed above under Certifications, as a list. Never invent one. Use an empty list if there are none.
-7. "education": NEVER invent education. Copy only what is listed above under Education${profile.education.length ? '' : ' — the candidate listed none, so return an empty array []'}. If the profile has no education, return "education": [].
+5. "skills": 8 to 14 short items: skills the candidate listed, plus skills their own job descriptions clearly show. Compare each one with the posting and leave out those that do not help. Phrase them in the posting's terms when equivalent. Most relevant first. Never add a licence, certification or named software they did not list, and never add a skill only because the posting asks for it.
+6. "highlights": 0 to 3 short lines taken ONLY from their achievements and other information (for example languages or awards). Use an empty list if there is nothing. Do not repeat certifications here.
+7. "certifications": ONLY the certifications listed above under Certifications, as a list. Never invent one. Use an empty list if there are none.
+8. "education": NEVER invent education. Copy only what is listed above under Education${profile.education.length ? '' : ' — the candidate listed none, so return an empty array []'}. If the profile has no education, return "education": [].
 
 NUMBERS: use a number or percentage only if that exact figure appears in the candidate's own text above. Otherwise describe the result in words.
 
 Return ONLY this JSON object, with no markdown and no commentary:
-{"headline":"","summary":"","experience":[{"jobIndex":0,"title":"","company":"","bullets":[""]}],"skills":[""],"highlights":[""],"certifications":[],"education":[]}`;
+{"headline":"","summary":"","matches":[{"jobIndex":0,"fit":"strong","evidence":[""]}],"experience":[{"jobIndex":0,"title":"","company":"","bullets":[""]}],"skills":[""],"highlights":[""],"certifications":[],"education":[]}`;
   return { system, user };
 }
 
@@ -674,19 +678,31 @@ function humanizeCheck(text) {
 }
 const HUMANIZE_STATS = { runs: 0, rewrites: 0, phrases: {} };
 
+// A job the candidate never described: nothing at all for their own business
+// (only they know what it does), a few basic duties for an ordinary job.
+function bulletRoom(job, room) {
+  if (job.description) return room;
+  return OWN_BUSINESS.test(job.title) ? 0 : Math.min(room, 3);
+}
+
 // Deterministic assembly: contact details, dates, education, certifications and
 // languages always come from the profile, never from the model, so none of them
 // can be invented.
 function finalizeResume(raw, profile, page) {
   const experience = [];
   const used = new Set();
+  // The model rates each job against the posting; the space it gets is enforced here.
+  const fit = {};
+  for (const m of Array.isArray(raw.matches) ? raw.matches : []) if (m && Number.isInteger(m.jobIndex)) fit[m.jobIndex] = m.fit;
+  const ROOM = { strong: 7, some: 4, low: 2 };
   for (const e of Array.isArray(raw.experience) ? raw.experience : []) {
     let idx = Number.isInteger(e && e.jobIndex) ? e.jobIndex : -1;
     if (!profile.jobs[idx]) idx = matchJob(e || {}, profile.jobs);
     const pj = profile.jobs[idx];
     if (!pj || used.has(idx)) continue; // drops any job the model invented
     used.add(idx);
-    const bullets = (Array.isArray(e.bullets) ? e.bullets : []).map(clean).filter((b) => b.length > 12).slice(0, 7);
+    const bullets = (Array.isArray(e.bullets) ? e.bullets : []).map(clean).filter((b) => b.length > 12)
+      .slice(0, bulletRoom(pj, ROOM[fit[idx]] || 5));
     experience.push({ title: keepTrueName(e.title, pj.title), company: keepTrueName(e.company, pj.company), duration: pj.dates, bullets });
   }
   profile.jobs.forEach((pj, i) => {
